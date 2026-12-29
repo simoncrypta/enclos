@@ -1,0 +1,99 @@
+namespace enclos
+
+priv const WORKERS: u64 = 4
+
+@derive(Copy)
+priv struct Group { start: u64, end: u64, slash: u64, next: u64 }
+
+// Git groups a directory's children together. Give a whole subtree to one
+// worker so only that worker creates its directories and sets their modes.
+priv fn walk(src: std.os.BorrowedDirFd, dst: std.os.BorrowedDirFd, paths: [u8], prefix: u64,
+    extra: [u8], warned: std.sync.Atomic<bool>, parallel: bool, staged: bool)
+    needs { Linux, std.os.Libc, std.sys.Stdio, std.sys.Random, std.tasks.Tasks } fails { Problem } {
+    if !staged {
+        let entries = dst.list_dir() catch {
+            std.os.Errno { code } => fail problem_at(paths[..prefix], code),
+        }
+        for entry in entries {
+            if entry.kind is .Dir && staging_name(entry.name) {
+                let parent = std.path.OsPath.from_bytes(paths[..prefix]).display_safe()
+                std.sys.Stdio.eprintln("enclos: possible unfinished copy: $parent${entry.name} (left untouched)")
+            }
+        }
+    }
+    let groups: Vec<Group> = []
+    let i: u64 = 0
+    while i < paths.len() {
+        let end = std.bytes.find_byte(paths, i, paths.len(), 0)
+        let path = paths[i..end]
+        let slash = std.bytes.find_byte(path, prefix, path.len(), 47)
+        let name = path[prefix..slash]
+        let start = i
+        i = end + 1
+        if slash < path.len() {
+            while i < paths.len() && std.bytes.starts_with(paths[i..], path[..slash + 1]) {
+                i = std.bytes.find_byte(paths, i, paths.len(), 0) + 1
+            }
+        }
+        let directory = slash < path.len()
+        if slash + 1 == path.len() || excluded(name, directory, extra) || (directory && staging_name(name)) { continue }
+        if name.is_empty() || std.bytes.eq(name, ".") || std.bytes.eq(name, "..") {
+            fail problem_at(path, std.os.EINVAL)
+        }
+        groups.push(Group { start, end, slash, next: i })
+    }
+    if parallel && groups.len() >= WORKERS {
+        groups.sort_by { a, b => (b.next - b.start).cmp(a.next - a.start) }
+        // If one directory dominates (e.g. node_modules beside a few dotfiles),
+        // split inside it instead of giving most of the work to one thread.
+        if groups[0].next - groups[0].start <= paths.len() / 2 {
+            let _ = std.tasks.all_n(groups.len(), WORKERS) { index =>
+                try copy_group(src, dst, paths, prefix, extra, warned, groups[index], false, staged)
+            }?
+            return
+        }
+    }
+    for group in groups { copy_group(src, dst, paths, prefix, extra, warned, group, parallel, staged)? }
+}
+
+priv fn copy_group(src: std.os.BorrowedDirFd, dst: std.os.BorrowedDirFd, paths: [u8], prefix: u64,
+    extra: [u8], warned: std.sync.Atomic<bool>, group: Group, parallel: bool, staged: bool)
+    needs { Linux, std.os.Libc, std.sys.Stdio, std.sys.Random, std.tasks.Tasks } fails { Problem } {
+    let path = paths[group.start..group.end]
+    let name = path[prefix..group.slash]
+    try {
+        let existing: Option<std.sys.FileKind> = if staged { .None } else { kind(dst, name)? }
+        if group.slash == path.len() {
+            if existing.is_some() { return }
+            copy_file(src, dst, name, warned, staged)?
+            return
+        }
+        if existing.is_some() && !(existing is .Some(.Dir)) { return }
+        let from_dir = src.open_dir_at_nofollow_bytes(name) catch {
+            std.os.Errno { code } => {
+                // A removed or replaced directory invalidates all its listed children.
+                if code == std.os.ENOENT || code == std.os.ENOTDIR { return }
+                fail std.os.Errno { code }
+            },
+        }
+        defer from_dir.close_quiet()
+        if kind(from_dir.borrow_dir(), ".git")?.is_some() { return }
+        let children = paths[group.start..group.next]
+        let depth = group.slash + 1
+        if staged {
+            dst.mkdir_at_bytes(name, 0o700)?
+        } else if existing.is_none() {
+            if stage_dir(from_dir, dst, name, children, depth, extra, warned, parallel)? { return }
+            existing = kind(dst, name)?
+            if existing.is_some() && !(existing is .Some(.Dir)) { return }
+        }
+        let to_dir = dst.open_dir_at_nofollow_bytes(name)?
+        defer to_dir.close_quiet()
+        if !staged && kind(to_dir.borrow_dir(), ".git")?.is_some() { return }
+        walk(from_dir.borrow_dir(), to_dir.borrow_dir(), children, depth, extra, warned, parallel, staged)?
+        if staged { preserve_mode(from_dir.borrow().fstat()?, to_dir.borrow())? }
+    } catch {
+        std.os.Errno { code } => fail problem_at(path, code),
+        Problem { why } => fail Problem { why },
+    }
+}

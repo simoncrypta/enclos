@@ -1,0 +1,84 @@
+namespace enclos
+
+priv fn staging_name(name: [u8]) -> bool {
+    let prefix = ".enclos-copy-"
+    if !std.bytes.starts_with(name, prefix) || name.len() == prefix.len() { return false }
+    for byte in name[prefix.len()..] { if byte < 48 || byte > 57 { return false } }
+    true
+}
+
+// Only descend from our open staging descriptor. A completed subtree may
+// already be read-only, and a symlink may point outside the worktree.
+priv fn clear_tree(parent: std.os.BorrowedDirFd, leaf: [u8]) needs { Linux, std.os.Libc } fails { std.os.Errno } {
+    restore_access(parent, leaf)?
+    let dir = parent.open_dir_at_nofollow_bytes(leaf)?
+    defer dir.close_quiet()
+    let cursor = std.os.DirCursor.new()
+    let buf = std.bytes.Bytes.new()
+    while cursor.next(dir, mut buf, 4096)? is .Some(entry) {
+        let name = buf.view_of()[entry.name_off..entry.name_off + entry.name_len]
+        if kind(dir.borrow_dir(), name)? is .Some(.Dir) {
+            clear_tree(dir.borrow_dir(), name)?
+        } else {
+            dir.unlink_at_bytes(name, 0)?
+        }
+    }
+    parent.unlink_at_bytes(leaf, std.os.AT_REMOVEDIR)?
+}
+
+priv fn cleanup(dst: std.os.BorrowedDirFd, tmp: str, outer: std.os.DirFd, published: bool)
+    needs { Linux, std.os.Libc } fails { std.os.Errno } {
+    // Do not enumerate outer: on btrfs its open cursor can predate tree.
+    if !published { clear_tree(outer.borrow_dir(), "tree")? }
+    let held = std.sys.stat_meta(outer.borrow().fstat()?)
+    let named = std.sys.stat_meta(dst.fstatat(tmp, std.os.AT_SYMLINK_NOFOLLOW)?)
+    if held.file_id() != named.file_id() { fail std.os.Errno { code: std.os.EIO } }
+    dst.unlink_at(tmp, std.os.AT_REMOVEDIR)?
+}
+
+// The outer directory stays private even after the payload takes its final mode.
+priv fn open_stage(dst: std.os.BorrowedDirFd, tmp: str) -> std.os.DirFd needs { std.os.Libc } fails { std.os.Errno } {
+    dst.mkdir_at_bytes(tmp, 0o700)?
+    errdefer dst.unlink_at(tmp, std.os.AT_REMOVEDIR) ?? ()
+    let outer = dst.open_dir_at_nofollow(tmp)?
+    errdefer outer.close_quiet()
+    outer.mkdir_at_bytes("tree", 0o700)?
+    move outer
+}
+
+priv fn stage_dir(src: std.os.DirFd, dst: std.os.BorrowedDirFd, name: [u8], children: [u8], depth: u64,
+    extra: [u8], warned: std.sync.Atomic<bool>, parallel: bool) -> bool
+    needs { Linux, std.os.Libc, std.sys.Stdio, std.sys.Random, std.tasks.Tasks } fails { Problem, std.os.Errno } {
+    let tmp = ".enclos-copy-${std.rand.below(std.u64.MAX)?}"
+    let outer = open_stage(dst, tmp)?
+    defer outer.close_quiet()
+    let published = false
+    let result = try {
+        try {
+            let tree = outer.open_dir_at_nofollow("tree")?
+            defer tree.close_quiet()
+            walk(src.borrow_dir(), tree.borrow_dir(), children, depth, extra, warned, parallel, true)?
+            // Moving a directory across parents requires write access to it.
+            // Keep a read-only root private until the rename, then use the held fd.
+            let stat = src.borrow().fstat()?
+            let writable = std.sys.stat_mode(stat) & 0o200 != 0
+            if writable { preserve_mode(stat, tree.borrow())? }
+            published = publish(outer.borrow_dir(), "tree", dst, name)?
+            if published && !writable { preserve_mode(stat, tree.borrow())? }
+        } catch {
+            std.os.Errno { code } => fail problem_at(children[..depth - 1], code),
+            Problem { why } => fail Problem { why },
+        }
+    }
+    cleanup(dst, tmp, outer, published) catch {
+        std.os.Errno { code } => {
+            let parent = std.path.OsPath.from_bytes(children[..depth - name.len() - 1]).display_safe()
+            let error = std.os.Errno { code }
+            std.sys.Stdio.eprintln("enclos: cleanup $parent$tmp: ${error.message()}")
+            result?
+            fail std.os.Errno { code }
+        },
+    }
+    result?
+    published
+}

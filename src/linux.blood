@@ -1,0 +1,159 @@
+namespace enclos
+
+priv extern service ProcessMask {
+    fn umask(mask: u32) -> u32 = "umask";
+}
+
+priv shareable extern service Linux {
+    fn chmod_at(dir: i32, name: std.ffi.CStr, mode: u32, flags: i32) -> i32 fails { std.os.Errno } = "fchmodat";
+    fn clone(dst: i32, request: u64, src: i32) -> i32 fails { std.os.Errno } = "ioctl";
+    fn read_link(dir: i32, name: std.ffi.CStr, mut target: [u8]) -> i64 fails { std.os.Errno } = "readlinkat";
+    fn link(target: std.ffi.CStr, dir: i32, name: std.ffi.CStr) -> i32 fails { std.os.Errno } = "symlinkat";
+    fn rename(src: i32, @ptr old: [u8], dst: i32, @ptr name: [u8], flags: u32) -> i32 fails { std.os.Errno } = "renameat2";
+}
+
+priv const FICLONE: u64 = 0x40049409
+priv const RENAME_NOREPLACE: u32 = 1
+
+priv fn copy_link(src: std.os.BorrowedDirFd, dst: std.os.BorrowedDirFd, name: [u8]) needs { Linux } fails { std.os.Errno } {
+    provide { std.mem.Arena } {
+        let leaf = std.ffi.CStr.from_bytes(name) ?? fail std.os.Errno { code: std.os.EINVAL }
+        let bytes: [u8; 4096] = [0; 4096]
+        let size = Linux.read_link(src.raw_fd(), leaf, mut bytes) catch {
+            std.os.Errno { code } => {
+                if code == std.os.ENOENT { return }
+                fail std.os.Errno { code }
+            },
+        }
+        let n = size.to_u64()
+        if n == bytes.len() { fail std.os.Errno { code: std.os.ENAMETOOLONG } }
+        let target = std.ffi.CStr.from_bytes(bytes[..n]) ?? fail std.os.Errno { code: std.os.EINVAL }
+        let _ = Linux.link(target, dst.raw_fd(), leaf) catch {
+            std.os.Errno { code } => {
+                if code == std.os.EEXIST { return }
+                fail std.os.Errno { code }
+            },
+        }
+    }
+}
+
+// A staged directory can already have its source's execute-only mode.
+priv fn restore_access(parent: std.os.BorrowedDirFd, name: [u8]) needs { Linux } fails { std.os.Errno } {
+    provide { std.mem.Arena } {
+        let leaf = std.ffi.CStr.from_bytes(name) ?? fail std.os.Errno { code: std.os.EINVAL }
+        let _ = Linux.chmod_at(parent.raw_fd(), leaf, 0o700, std.os.AT_SYMLINK_NOFOLLOW)?
+    }
+}
+
+priv fn safe_mode(mode: u16, same_owner: bool, same_group: bool) -> u32 {
+    let bits = mode & 0o7777
+    if !same_owner { bits = bits & 0o3777 }
+    if !same_group { bits = bits & 0o5777 }
+    bits.to_u32()
+}
+
+priv fn preserve_mode(src: std.sys.CStat, dst: std.os.BorrowedFd) needs { std.os.Libc } fails { std.os.Errno } {
+    let mode = std.sys.stat_mode(src) & 0o7777
+    let bits = mode.to_u32()
+    if mode & 0o6000 != 0 {
+        let created = dst.fstat()?
+        bits = safe_mode(mode, std.sys.stat_uid(src) == std.sys.stat_uid(created),
+            std.sys.stat_gid(src) == std.sys.stat_gid(created))
+    }
+    std.os.fchmod(dst.raw_fd(), bits)?
+}
+
+priv fn fill(src: std.os.Fd, dst: std.os.Fd, warned: std.sync.Atomic<bool>)
+    needs { Linux, std.os.Libc, std.sys.Stdio } fails { std.os.Errno } {
+    let stat = src.fstat()?
+    if !(std.sys.stat_meta(stat).kind is .File) { fail std.os.Errno { code: std.os.EINVAL } }
+    let raw = dst.borrow().raw_fd()
+    let _: i32 = Linux.clone(raw, FICLONE, src.borrow().raw_fd()) catch {
+        std.os.Errno { code } => {
+            if !std.os.clone_unsupported(code) && code != std.os.ENOTTY { fail std.os.Errno { code } }
+            if !warned.swap(true, .Relaxed) {
+                std.sys.Stdio.eprintln("enclos: cannot share disk blocks, using a full copy")
+            }
+            let bytes: [u8; 65536] = [0; 65536]
+            loop {
+                let n = src.read(mut bytes)?
+                if n == 0 { break }
+                std.os.write_all(dst, bytes[..n])?
+            }
+            0
+        },
+    }
+    preserve_mode(stat, dst.borrow())?
+}
+
+priv fn copy_file(src: std.os.BorrowedDirFd, dst: std.os.BorrowedDirFd, name: [u8], warned: std.sync.Atomic<bool>, staged: bool)
+    needs { Linux, std.os.Libc, std.sys.Stdio, std.sys.Random } fails { std.os.Errno } {
+    let input = src.open_at_bytes(name, std.os.o_nofollow() | std.os.O_NONBLOCK, 0) catch {
+        std.os.Errno { code } => {
+            if code == std.os.ENOENT { return }
+            if code == std.os.ELOOP { return copy_link(src, dst, name)? }
+            fail std.os.Errno { code }
+        },
+    }
+    defer std.os.close_quiet(move input)
+    let tmp = if staged { "" } else { ".enclos-${std.rand.below(std.u64.MAX)?}" }
+    let leaf: [u8] = if staged { name } else { tmp }
+    let output = dst.open_at_bytes(leaf, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL, 0o600)?
+    errdefer dst.unlink_at_bytes(leaf, 0) ?? ()
+    fill(input, output, warned) catch {
+        std.os.Errno { code } => {
+            std.os.close_quiet(move output)
+            fail std.os.Errno { code }
+        },
+    }
+    std.os.close(move output)?
+    if !staged && !publish(dst, tmp, dst, name)? { dst.unlink_at(tmp, 0)? }
+}
+
+// False means a competing writer won. Never replace their file or directory.
+priv fn publish(src: std.os.BorrowedDirFd, tmp: str, dst: std.os.BorrowedDirFd, name: [u8]) -> bool
+    needs { Linux } fails { std.os.Errno } {
+    let leaf = std.bytes.Bytes.with_capacity(name.len() + 1)
+    leaf.push_bytes(name)
+    leaf.push_byte(0)
+    let _ = Linux.rename(src.raw_fd(), "$tmp\0", dst.raw_fd(), leaf, RENAME_NOREPLACE) catch {
+        std.os.Errno { code } => {
+            if code == std.os.EEXIST || code == std.os.ENOTEMPTY { return false }
+            fail std.os.Errno { code }
+        },
+    }
+    true
+}
+
+priv fn kind(dir: std.os.BorrowedDirFd, name: [u8]) -> Option<std.sys.FileKind> needs { std.os.Libc } fails { std.os.Errno } {
+    let stat = dir.fstatat_bytes(name, std.os.AT_SYMLINK_NOFOLLOW) catch {
+        std.os.Errno { code } => {
+            if code == std.os.ENOENT { return .None }
+            fail std.os.Errno { code }
+        },
+    }
+    .Some(std.sys.stat_meta(stat).kind)
+}
+
+priv fn problem_at(path: [u8], code: i32) -> Problem {
+    let file = std.path.OsPath.from_bytes(path).display_safe()
+    let error = std.os.Errno { code }
+    Problem { why: "$file: ${error.message()}" }
+}
+
+priv fn copy_paths(root: [u8], paths: [u8], extra: [u8])
+    needs { Linux, ProcessMask, std.os.Libc, std.sys.Stdio, std.sys.Random, std.tasks.Tasks } fails { Problem } {
+    let src = std.os.DirFd.open_dir_nofollow_bytes(root) catch {
+        std.os.Errno { code } => fail problem_at(root, code),
+    }
+    defer src.close_quiet()
+    let dst = std.os.DirFd.open_dir(".") catch {
+        std.os.Errno { code } => fail problem_at(".", code),
+    }
+    defer dst.close_quiet()
+    // umask is process-wide. Set it before starting workers and restore it after they join.
+    let previous = ProcessMask.umask(0o077)
+    defer { let _ = ProcessMask.umask(previous) }
+    let warned = std.sync.Atomic.new(false)
+    walk(src.borrow_dir(), dst.borrow_dir(), paths, 0, extra, warned, true, false)?
+}

@@ -1,0 +1,81 @@
+namespace enclos
+
+priv struct Problem { why: str }
+
+priv fn git(args: Vec<str>, root: [u8] = [], optional: bool = false) -> Vec<u8>
+    needs { std.sys.Process, std.sys.Stdio } fails { Problem } {
+    let words: Vec<std.bytes.Bytes> = [std.bytes.Bytes.from_vec(std.bytes.of_str("git"))]
+    if root.len() > 0 {
+        words.push(std.bytes.Bytes.from_vec(std.bytes.of_str("-C")))
+        let dir = std.bytes.Bytes.new()
+        dir.push_bytes(root)
+        words.push(move dir)
+    }
+    for arg in args { words.push(std.bytes.Bytes.from_vec(std.bytes.of_str(arg))) }
+    let results = std.sys.run_bytes_batch([std.sys.RawCommand.new(move words)], 1) catch {
+        std.sys.IoError { kind, .. } => fail Problem { why: "git: ${kind.message()}" },
+    }
+    let out = results.pop() ?? fail Problem { why: "git did not run" }
+    if out.truncated { fail Problem { why: "git ${args[0]}: output too large" } }
+    let absent = optional && out.status == .Code(1) && out.stderr.is_empty()
+    if !absent && out.status != .Code(0) {
+        let detail = std.path.OsPath.from_bytes(out.stderr).to_str_lossy()
+        fail Problem { why: "git ${args[0]} failed: $detail" }
+    }
+    if !out.stderr.is_empty() { std.sys.Stdio.write_err_bytes(out.stderr) ?? () }
+    out.stdout
+}
+
+priv fn excluded(name: [u8], directory: bool, extra: [u8]) -> bool {
+    if std.bytes.eq(name, ".git") || std.bytes.eq(name, ".beads")
+        || std.bytes.eq(name, ".bercail") || std.bytes.eq(name, ".entire") { return true }
+    if !directory { return false }
+    let i: u64 = 0
+    while i < extra.len() {
+        let end = std.bytes.find_byte(extra, i, extra.len(), 0)
+        if std.bytes.eq(name, extra[i..end]) { return true }
+        i = end + 1
+    }
+    false
+}
+
+priv fn copy()
+    needs { std.sys.Process, std.sys.Random, std.sys.Stdio, std.os.Libc, Linux, ProcessMask, std.tasks.Tasks }
+    fails { Problem } {
+    let trees = git(["worktree", "list", "--porcelain", "-z"])?
+    let end = std.bytes.find_byte(trees, 0, trees.len(), 0)
+    if !std.bytes.starts_with(trees, "worktree /") || std.bytes.starts_with(trees[end..], "\0bare\0") {
+        fail Problem { why: "no main checkout" }
+    }
+    // The first porcelain record is the main checkout. Match a later one
+    // exactly, including a leading empty prefix line for the worktree root.
+    let here = git(["rev-parse", "--show-prefix", "--show-toplevel"])?
+    let record = std.bytes.Bytes.new()
+    record.push_str("\0\0worktree ")
+    if here.len() > 2 { record.push_bytes(here[1..here.len() - 1]) }
+    record.push_byte(0)
+    if here.is_empty() || here[0] != 10 || std.bytes.find(trees, end, trees.len(), record) == trees.len() {
+        fail Problem { why: "run enclos copy at the root of a linked worktree" }
+    }
+    let root = trees.view_of()[9..end]
+    let extra = git(["config", "--local", "-z", "--get-all", "enclos.exclude"], [], true)?
+    let paths = git(["ls-files", "--others", "--ignored", "--exclude-standard", "-z"], root)?
+    copy_paths(root, paths, extra)?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, Linux, ProcessMask, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        if args.len() != 1 || args[0] != "copy" {
+            std.sys.Stdio.eprintln("usage: enclos copy")
+            return 2
+        }
+        copy() catch {
+            Problem { why } => {
+                std.sys.Stdio.eprintln("enclos: $why")
+                return 1
+            },
+        }
+        0
+    }
+}

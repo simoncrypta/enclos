@@ -1,0 +1,51 @@
+name: CI
+on: [push, pull_request]
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    env:
+      BLOOD_TOOLCHAIN: local
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Install the pinned Blood toolchain
+        run: |
+          version=$(awk -F'"' '/toolchain:/ {print $2}' package.blood)
+          archive="blood-$version-linux-x86_64.tar.gz"
+          cd "$RUNNER_TEMP"
+          curl -fsSLO "https://github.com/anomalyco/blood/releases/download/v$version/$archive"
+          echo "e17a873659d8efbc8b772a50fdfda5d4caa34918f03d69b7bbc519028aceda94  $archive" | sha256sum -c -
+          mkdir toolchain
+          tar -xzf "$archive" -C toolchain
+          echo "$RUNNER_TEMP/toolchain" >> "$GITHUB_PATH"
+      - name: Check, lint and build
+        run: |
+          blood check
+          blood lint
+          blood build -o enclos
+      - name: Test block sharing and the CLI on btrfs
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y btrfs-progs e2fsprogs
+          image="$RUNNER_TEMP/disk.img"
+          truncate -s 512M "$image"
+          mkfs.btrfs -q "$image"
+          export TMPDIR="$RUNNER_TEMP/btrfs"
+          mkdir "$TMPDIR"
+          sudo mount -o loop "$image" "$TMPDIR"
+          trap 'sudo umount "$TMPDIR"' EXIT
+          sudo chown "$USER" "$TMPDIR"
+          test "$(stat -f -c%T "$TMPDIR")" = btrfs
+          BLOOD_NO_VERDICT_CACHE=1 blood --json test | tee "$RUNNER_TEMP/results"
+          jq -e '.ok and .skipped == 0 and any(.choices[];
+            .name == "enclos.copy shares disk blocks on btrfs" and .observation.ran > 0)' "$RUNNER_TEMP/results"
+          python3 tests/cli.py ./enclos
+      - name: Test full-copy fallback on tmpfs
+        run: |
+          test "$(stat -f -c%T /dev/shm)" = tmpfs
+          TMPDIR=/dev/shm python3 tests/cli.py ./enclos
