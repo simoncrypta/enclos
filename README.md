@@ -1,6 +1,35 @@
 # enclos
 
-Copy ignored files from the main Git checkout into a linked worktree on Linux.
+Create Git worktrees on Linux and copy ignored files into them.
+
+## Create a worktree
+
+```sh
+enclos create feat/search --base origin/main
+enclos create fix --base 1a2b3c4
+enclos create review
+```
+
+`enclos create BRANCH [--base REV]` prints the absolute path on stdout.
+Without `--base`, it checks out a local branch if it exists or creates one
+at `HEAD`. With `--base`, the branch must be new. Use a local commit or
+remote-tracking ref. Enclos doesn't fetch, run checkout hooks or copy
+ignored files during creation.
+
+For a main checkout at `/work/app`, `feat/search` goes in `/work/app.feat-search`.
+To use `/work/feat-search` instead, run `git config --local enclos.parent ..`.
+The parent must exist. Relative paths start at the main checkout. Enclos
+refuses occupied paths, even empty folders. Branches and paths must be UTF-8.
+
+Creation requires Git 2.46 or newer. Enclos checks out the files before
+creating and attaching a new branch in one Git transaction. If creation
+fails, it removes its own clean checkout. If it finds other work (including
+ignored files) or can't safely clean up, it leaves the folder and reports
+the path on stderr. Wait for the command to finish before writing there:
+Git can't exclude a writer during the final removal.
+
+## Copy ignored files
+
 Run `enclos copy` at the root of the linked worktree. It takes no arguments.
 
 ```sh
@@ -55,7 +84,7 @@ python3 tests/cli.py ./enclos
 
 ## Roadmap
 
-`create`, `list` and `remove` are planned. Only `copy` is available today.
+`list` and `remove` are planned.
 
 An *enclos* is a fenced pasture in French. The tool is being built for [bercail](https://github.com/simoncrypta/bercail), and will work without it.
 

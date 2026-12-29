@@ -141,6 +141,28 @@ priv fn problem_at(path: [u8], code: i32) -> Problem {
     Problem { why: "$file: ${error.message()}" }
 }
 
+priv fn reserve_checkout(path: str) -> std.os.DirFd needs { std.os.Libc } fails { Problem } {
+    try {
+        std.os.mkdir(path, 0o700)?
+        errdefer std.os.rmdir(path) ?? ()
+        std.os.DirFd.open_dir_nofollow(path)?
+    } catch {
+        std.os.Errno { code } => fail problem_at(path, code),
+    }
+}
+
+priv fn check_checkout(path: str, held: std.os.DirFd, discard_empty: bool = false)
+    needs { std.os.Libc } fails { Problem } {
+    try {
+        let original = std.sys.stat_meta(held.borrow().fstat()?)
+        let current = std.sys.stat_meta(std.os.lstat(path)?)
+        if original.file_id() != current.file_id() { fail std.os.Errno { code: std.os.EIO } }
+        if discard_empty { std.os.rmdir(path)? }
+    } catch {
+        std.os.Errno { code } => fail problem_at(path, code),
+    }
+}
+
 priv fn copy_paths(root: [u8], paths: [u8], extra: [u8])
     needs { Linux, ProcessMask, std.os.Libc, std.sys.Stdio, std.sys.Random, std.tasks.Tasks } fails { Problem } {
     let src = std.os.DirFd.open_dir_nofollow_bytes(root) catch {

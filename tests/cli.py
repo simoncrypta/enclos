@@ -6,11 +6,21 @@ import sys
 sys.dont_write_bytecode = True
 
 import copy_cases
+import create
 import publication
 from helpers import checkout
 
 
 tests = (
+    create.creates_from_commit_and_remote_without_extra_branches,
+    create.checks_out_existing_branch_in_configured_parent,
+    create.refuses_collisions_and_bad_inputs,
+    create.rolls_back_failed_branch_creation,
+    create.rolls_back_partial_checkout_and_keeps_existing_branch,
+    create.preserves_competing_branch_and_ignored_work,
+    create.keeps_checkout_when_git_cannot_inspect_it,
+    create.preserves_tracked_edit_despite_ignore_stat,
+    create.never_recreates_a_vanished_branch_from_a_remote,
     copy_cases.copies_only_main_ignored_files,
     copy_cases.skips_excluded_folders_and_worktrees,
     copy_cases.preserves_existing_paths_and_does_not_follow_links,

@@ -2,9 +2,11 @@ namespace enclos
 
 priv struct Problem { why: str }
 
-priv fn git(args: Vec<str>, root: [u8] = [], optional: bool = false) -> Vec<u8>
-    needs { std.sys.Process, std.sys.Stdio } fails { Problem } {
+priv fn git_command(args: Vec<str>, root: [u8], options: [str] = []) -> std.sys.RawCommand {
     let words: Vec<std.bytes.Bytes> = [std.bytes.Bytes.from_vec(std.bytes.of_str("git"))]
+    for word in options {
+        words.push(std.bytes.Bytes.from_vec(std.bytes.of_str(word)))
+    }
     if root.len() > 0 {
         words.push(std.bytes.Bytes.from_vec(std.bytes.of_str("-C")))
         let dir = std.bytes.Bytes.new()
@@ -12,13 +14,19 @@ priv fn git(args: Vec<str>, root: [u8] = [], optional: bool = false) -> Vec<u8>
         words.push(move dir)
     }
     for arg in args { words.push(std.bytes.Bytes.from_vec(std.bytes.of_str(arg))) }
-    let results = std.sys.run_bytes_batch([std.sys.RawCommand.new(move words)], 1) catch {
+    std.sys.RawCommand.new(move words)
+}
+
+priv fn git(args: Vec<str>, root: [u8] = [], optional: bool = false, options: [str] = []) -> Vec<u8>
+    needs { std.sys.Process, std.sys.Stdio } fails { Problem } {
+    let results = std.sys.run_bytes_batch([git_command(args, root, options)], 1) catch {
         std.sys.IoError { kind, .. } => fail Problem { why: "git: ${kind.message()}" },
     }
     let out = results.pop() ?? fail Problem { why: "git did not run" }
     if out.truncated { fail Problem { why: "git ${args[0]}: output too large" } }
     let absent = optional && out.status == .Code(1) && out.stderr.is_empty()
-    if !absent && out.status != .Code(0) {
+    // Git can report success even when it couldn't inspect an untracked folder.
+    if (!absent && out.status != .Code(0)) || (args[0] == "status" && !out.stderr.is_empty()) {
         let detail = std.path.OsPath.from_bytes(out.stderr).to_str_lossy()
         fail Problem { why: "git ${args[0]} failed: $detail" }
     }
@@ -39,14 +47,19 @@ priv fn excluded(name: [u8], directory: bool, extra: [u8]) -> bool {
     false
 }
 
-priv fn copy()
-    needs { std.sys.Process, std.sys.Random, std.sys.Stdio, std.os.Libc, Linux, ProcessMask, std.tasks.Tasks }
-    fails { Problem } {
-    let trees = git(["worktree", "list", "--porcelain", "-z"])?
+priv fn main_end(trees: [u8]) -> u64 fails { Problem } {
     let end = std.bytes.find_byte(trees, 0, trees.len(), 0)
     if !std.bytes.starts_with(trees, "worktree /") || std.bytes.starts_with(trees[end..], "\0bare\0") {
         fail Problem { why: "no main checkout" }
     }
+    end
+}
+
+priv fn copy()
+    needs { std.sys.Process, std.sys.Random, std.sys.Stdio, std.os.Libc, Linux, ProcessMask, std.tasks.Tasks }
+    fails { Problem } {
+    let trees = git(["worktree", "list", "--porcelain", "-z"])?
+    let end = main_end(trees)?
     // The first porcelain record is the main checkout. Match a later one
     // exactly, including a leading empty prefix line for the worktree root.
     let here = git(["rev-parse", "--show-prefix", "--show-toplevel"])?
@@ -63,19 +76,32 @@ priv fn copy()
     copy_paths(root, paths, extra)?
 }
 
+priv fn dispatch(args: Vec<str>) -> u8
+    needs { std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Stdio, std.os.Libc, Linux, ProcessMask, std.tasks.Tasks }
+    fails { Problem } {
+    if args.len() == 1 && args[0] == "copy" {
+        copy()?
+    } else if (args.len() == 2 || (args.len() == 4 && args[2] == "--base")) && args[0] == "create" {
+        // A lossy conversion could select a different branch or base.
+        for i in 1..args.len() {
+            let raw = std.sys.Env.arg_bytes(i) ?? fail Problem { why: "missing argument" }
+            if !std.bytes.eq(raw, args[i]) { fail Problem { why: "expected UTF-8 arguments" } }
+        }
+        create(args)?
+    } else {
+        std.sys.Stdio.eprintln("usage: enclos copy\n       enclos create BRANCH [--base REV]")
+        return 2
+    }
+    0
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host, std.os.Libc, Linux, ProcessMask, std.tasks.PoolTasks } {
-        let args = std.os.args()
-        if args.len() != 1 || args[0] != "copy" {
-            std.sys.Stdio.eprintln("usage: enclos copy")
-            return 2
-        }
-        copy() catch {
+        dispatch(std.os.args()) catch {
             Problem { why } => {
                 std.sys.Stdio.eprintln("enclos: $why")
-                return 1
+                1
             },
         }
-        0
     }
 }
