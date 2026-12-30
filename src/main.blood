@@ -1,5 +1,7 @@
 namespace enclos
 
+priv const VERSION: str = "0.1.0-dev"
+
 priv struct Problem { why: str }
 
 priv fn git_command(args: Vec<str>, root: [u8], options: [str] = []) -> std.sys.RawCommand needs { std.sys.Process } {
@@ -89,7 +91,7 @@ priv fn dispatch(args: Vec<str>, check: bool) -> u8
         if !std.bytes.eq(raw, args[i]) { fail Problem { why: "expected UTF-8 arguments" } }
     }
     if args.len() == 1 && args[0] == "--version" {
-        std.sys.Stdio.write_out("enclos 0.1.0-dev\n")?
+        std.sys.Stdio.write_out("enclos $VERSION\n")?
     } else if args.len() == 1 && args[0] == "copy" {
         copy()?
     } else if args.len() >= 2 && args[0] == "create" && (if args[1] == "--existing" { args.len() == 3 }

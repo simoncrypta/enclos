@@ -1,6 +1,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 
 from create import output
@@ -42,7 +43,9 @@ def commit(dst, file):
 def reports_version_without_git(binary, src, dst):
     os.environ["PATH"] = ""
     result = run(binary, src.parent, "--version")
-    assert result.stdout == b"enclos 0.1.0-dev\n" and not result.stderr
+    source = Path(__file__).resolve().parents[1] / "src/main.blood"
+    version, = re.findall(r'^priv const VERSION: str = "([^"]+)"$', source.read_text(), re.M)
+    assert result.stdout == f"enclos {version}\n".encode() and not result.stderr, result
     run(binary, src.parent, "--version", "extra", code=2)
 
 

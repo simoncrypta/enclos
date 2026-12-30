@@ -1,0 +1,57 @@
+name: Linux release build
+on:
+  push:
+    branches: [release-build]
+    tags: ['**']
+  workflow_dispatch:
+permissions:
+  contents: read
+
+jobs:
+  linux-x64:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Build the Linux archive on Debian bookworm
+        run: |
+          docker build -f .github/release.Dockerfile --target build -t enclos-build .
+          mkdir dist
+          docker run --rm --network none --user "$(id -u):$(id -g)" \
+            -e GITHUB_SHA -e GITHUB_REF_TYPE -e GITHUB_REF_NAME \
+            -v "$PWD:/src:ro" -v "$PWD/dist:/dist" enclos-build bash /src/.github/build-release.sh
+      - name: Verify and test the archive without Blood on btrfs and tmpfs
+        shell: bash
+        run: |
+          docker build -f .github/release.Dockerfile --target test -t enclos-test .
+          sudo apt-get update
+          sudo apt-get install -y btrfs-progs
+          image="$RUNNER_TEMP/disk.img"
+          truncate -s 512M "$image"
+          mkfs.btrfs -q "$image"
+          export TMPDIR="$RUNNER_TEMP/btrfs"
+          mkdir "$TMPDIR"
+          sudo mount -o loop "$image" "$TMPDIR"
+          trap 'sudo umount "$TMPDIR"' EXIT
+          sudo chown "$USER" "$TMPDIR"
+          docker run --rm -i --network none --user "$(id -u):$(id -g)" \
+            -v "$PWD:/src:ro" -v "$PWD/dist:/dist:ro" -v "$TMPDIR:/btrfs" enclos-test bash -e <<'TEST'
+          if command -v blood; then
+            echo 'Test image must not include Blood' >&2
+            exit 1
+          fi
+          git --version | grep -Fx 'git version 2.46.0'
+          (cd /dist && sha256sum -c SHA256SUMS)
+          tar -xzf /dist/*.tar.gz
+          cmp LICENSE /src/LICENSE
+          test "$(stat -f -c%T /btrfs)" = btrfs
+          TMPDIR=/btrfs python3 /src/tests/cli.py ./enclos
+          test "$(stat -f -c%T /dev/shm)" = tmpfs
+          TMPDIR=/dev/shm python3 /src/tests/cli.py ./enclos
+          TEST
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: enclos-linux-x64
+          path: dist/
+          if-no-files-found: error
