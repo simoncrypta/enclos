@@ -8,7 +8,7 @@ priv const CHECKOUT_OPTIONS: [str; 7] = ["--no-lazy-fetch", "-c", "core.hooksPat
 
 priv fn git_input(args: Vec<str>, path: str, input: [u8]) needs { std.sys.Process } fails { Problem } {
     let opts = std.sys.SpawnOptions {
-        stdin: .Pipe, stdout: .Null, stderr: .Inherit, own_group: true, reset_sigpipe: true,
+        stdin: .Pipe, stdout: .Null, stderr: .Inherit, own_group: false, reset_sigpipe: true,
     }
     let out = try {
         let child = std.sys.spawn_stdin_raw(git_command(args, path, CHECKOUT_OPTIONS), opts)?
@@ -32,8 +32,54 @@ priv fn checkout_path(root: [u8], branch: str) -> str needs { std.sys.Process, s
     std.path.normalize(std.path.join(std.path.join(main, parent), name))
 }
 
-priv fn plan_checkout(args: Vec<str>) -> Checkout needs { std.sys.Process, std.sys.Stdio } fails { Problem } {
-    let branch = args[1]
+priv fn lock_tip(mut child: std.sys.IoChild, tree: Checkout) fails { Problem } {
+    let ready = "start: ok\nprepare: ok\n"
+    let reply = std.bytes.Bytes.new()
+    try {
+        child.write_all("start\nverify refs/heads/${tree.branch} ${tree.oid}\nprepare\n")?
+        while reply.len() < ready.len && child.read_stdout_some(mut reply)? > 0 {}
+    } catch {
+        std.sys.IoError { kind, .. } => fail Problem { why: "git update-ref: ${kind.message()}" },
+    }
+    if !std.bytes.eq(reply, ready) { fail Problem { why: "cannot lock ${tree.branch} at ${tree.oid}" } }
+}
+
+// Let switch enforce Git's branch reservations, including a detached bisect.
+// In strict mode hold the original tip locked until switch returns. Closing
+// stdin aborts the verify-only transaction and releases the lock.
+priv fn switch_branch(tree: Checkout, strict: bool) needs { std.sys.Process, std.sys.Stdio } fails { Problem } {
+    let args: Vec<str> = ["switch", "-q", "--no-guess", "--no-overwrite-ignore", "--", tree.branch.clone()]
+    if !strict {
+        let _ = git(args, tree.path, false, CHECKOUT_OPTIONS)?
+        return
+    }
+    let cmd = std.sys.command(SELF_EXE)
+    cmd.args.push("${std.sys.Process.pid()}")
+    for option in CHECKOUT_OPTIONS { cmd.args.push(option.clone()) }
+    for arg in ["-C", tree.path.clone(), "update-ref", "--stdin", "--no-deref"] { cmd.args.push(arg.clone()) }
+    try {
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+            stdin: .Pipe, stdout: .Capture, stderr: .Inherit, own_group: false, reset_sigpipe: true,
+        })?
+        let result = try {
+            lock_tip(mut child, tree)?
+            // A symbolic branch would leave the actual target unlocked.
+            if !git(["symbolic-ref", "--quiet", "--no-recurse", "refs/heads/${tree.branch}"], tree.path, true)?.is_empty() {
+                fail Problem { why: "${tree.branch} is a symbolic ref" }
+            }
+            let _ = git(args, tree.path, false, CHECKOUT_OPTIONS)?
+        }
+        let out = std.sys.IoChild.close(move child)?
+        result?
+        if out.status != .Code(0) { fail Problem { why: "git update-ref failed" } }
+    } catch {
+        std.sys.IoError { kind, .. } => fail Problem { why: "git update-ref: ${kind.message()}" },
+        _ => ?,
+    }
+}
+
+priv fn plan_checkout(args: Vec<str>, strict: bool) -> Checkout needs { std.sys.Process, std.sys.Stdio } fails { Problem } {
+    let branch = if strict { args[2] } else { args[1] }
     if !std.bytes.eq(git(["check-ref-format", "--branch", branch.clone()])?, "$branch\n") {
         fail Problem { why: "expected a literal branch name" }
     }
@@ -45,6 +91,7 @@ priv fn plan_checkout(args: Vec<str>) -> Checkout needs { std.sys.Process, std.s
     }
     let local = git(["rev-parse", "--verify", "--quiet", "--end-of-options", ref], [], true)?
     let existing = !local.is_empty()
+    if strict && !existing { fail Problem { why: "no local branch $branch" } }
     if existing && args.len() == 4 { fail Problem { why: "$branch exists; omit --base" } }
     let base = if args.len() == 4 { args[3] } else { "HEAD" }
     if base.is_empty() { fail Problem { why: "empty --base" } }
@@ -94,7 +141,8 @@ priv fn create(args: Vec<str>) needs { std.sys.Process, std.sys.Stdio, std.os.Li
     for name in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR"] {
         if std.sys.Env.var_bytes(name).is_some() { fail Problem { why: "unset $name before creating a worktree" } }
     }
-    let tree = plan_checkout(args)?
+    let strict = args[1] == "--existing"
+    let tree = plan_checkout(args, strict)?
     let path = tree.path
     let held = reserve_checkout(path)?
     defer held.close_quiet()
@@ -113,9 +161,7 @@ priv fn create(args: Vec<str>) needs { std.sys.Process, std.sys.Stdio, std.os.Li
         partial = false
         verify_checkout(tree, held)?
         if tree.existing {
-            // Unlike worktree add, switch --no-guess won't recreate a vanished local branch.
-            let _ = git(["switch", "-q", "--no-guess", "--no-overwrite-ignore", "--", tree.branch.clone()],
-                path, false, CHECKOUT_OPTIONS)?
+            switch_branch(tree, strict)?
         } else {
             let ref = "refs/heads/${tree.branch}"
             let tx = "start\ncreate $ref ${tree.oid}\nsymref-update HEAD $ref oid ${tree.oid}\ncommit\n"

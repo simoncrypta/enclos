@@ -2,8 +2,9 @@ namespace enclos
 
 priv struct Problem { why: str }
 
-priv fn git_command(args: Vec<str>, root: [u8], options: [str] = []) -> std.sys.RawCommand {
-    let words: Vec<std.bytes.Bytes> = [std.bytes.Bytes.from_vec(std.bytes.of_str("git"))]
+priv fn git_command(args: Vec<str>, root: [u8], options: [str] = []) -> std.sys.RawCommand needs { std.sys.Process } {
+    let words: Vec<std.bytes.Bytes> = [std.bytes.Bytes.from_vec(std.bytes.of_str(SELF_EXE)),
+        std.bytes.Bytes.from_vec(std.bytes.of_str("${std.sys.Process.pid()}"))]
     for word in options {
         words.push(std.bytes.Bytes.from_vec(std.bytes.of_str(word)))
     }
@@ -79,24 +80,29 @@ priv fn copy()
     copy_paths(root, paths, extra)?
 }
 
-priv fn dispatch(args: Vec<str>) -> u8
+priv fn dispatch(args: Vec<str>, check: bool) -> u8
     needs { std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.os.Libc, Linux, ProcessMask, std.tasks.Tasks }
-    fails { Problem, std.sys.IoError } {
+    fails { Problem, Refusal, std.sys.IoError } {
     // A lossy conversion could select a different branch, base or worktree.
     for i in 0..args.len() {
         let raw = std.sys.Env.arg_bytes(i) ?? fail Problem { why: "missing argument" }
         if !std.bytes.eq(raw, args[i]) { fail Problem { why: "expected UTF-8 arguments" } }
     }
-    if args.len() == 1 && args[0] == "copy" {
+    if args.len() == 1 && args[0] == "--version" {
+        std.sys.Stdio.write_out("enclos 0.1.0-dev\n")?
+    } else if args.len() == 1 && args[0] == "copy" {
         copy()?
-    } else if (args.len() == 2 || (args.len() == 4 && args[2] == "--base")) && args[0] == "create" {
+    } else if args.len() >= 2 && args[0] == "create" && (if args[1] == "--existing" { args.len() == 3 }
+        else { args.len() == 2 || (args.len() == 4 && args[2] == "--base") }) {
         create(args)?
     } else if (args.len() == 1 || (args.len() == 2 && args[1] == "--json")) && args[0] == "list" {
         list_trees(args.len() == 2)?
     } else if args.len() == 2 && args[0] == "remove" && !args[1].starts_with("-") {
-        remove_tree(args[1])?
+        remove_tree(args[1], false)?
+    } else if check && args.len() == 3 && !args[2].starts_with("-") {
+        remove_tree(args[2], true)?
     } else {
-        std.sys.Stdio.eprintln("usage: enclos copy\n       enclos create BRANCH [--base REV]\n       enclos list [--json]\n       enclos remove PATH")
+        std.sys.Stdio.eprintln("usage: enclos --version\n       enclos copy\n       enclos create BRANCH [--base REV]\n       enclos create --existing BRANCH\n       enclos list [--json]\n       enclos remove [--check] PATH")
         return 2
     }
     0
@@ -104,14 +110,29 @@ priv fn dispatch(args: Vec<str>) -> u8
 
 pub fn main() -> u8 {
     provide { std.sys.Host, std.os.Libc, Linux, ProcessMask, std.tasks.PoolTasks } {
-        dispatch(std.os.args()) catch {
+        if std.sys.Env.arg0_bytes() is .Some(name) && std.bytes.eq(name, SELF_EXE) {
+            provide { GitChild } {
+                exec_git() catch {
+                    std.os.Errno { code } => std.sys.Stdio.eprintln(problem_at("git", code).why),
+                }
+            }
+            return 127
+        }
+        let args = std.os.args()
+        let check = args.len() >= 2 && args[0] == "remove" && args[1] == "--check"
+        let error: u8 = if check { 2 } else { 1 }
+        dispatch(args, check) catch {
             std.sys.IoError { kind, path } => {
                 std.sys.Stdio.eprintln("enclos: $path: ${kind.message()}")
+                error
+            },
+            Refusal { why } => {
+                std.sys.Stdio.eprintln("enclos: $why")
                 1
             },
             Problem { why } => {
                 std.sys.Stdio.eprintln("enclos: $why")
-                1
+                error
             },
         }
     }

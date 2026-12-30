@@ -1,5 +1,37 @@
 namespace enclos
 
+priv extern service GitChild {
+    fn prctl(option: i32, ...signal: i64) -> i32 fails { std.os.Errno } = "prctl";
+    fn getppid() -> i32 = "getppid";
+    fn getpgid(pid: i32) -> i32 fails { std.os.Errno } = "getpgid";
+    fn setpgid(pid: i32, group: i32) -> i32 fails { std.os.Errno } = "setpgid";
+    fn execvp(file: std.ffi.CStr, @ptr argv: [u64]) -> i32 fails { std.os.Errno } = "execvp";
+}
+
+priv const SELF_EXE: str = "/proc/self/exe"
+priv const PR_SET_PDEATHSIG: i32 = 1
+
+// Blood's batch runner creates a new group. Rejoin enclos before Git can fork
+// helpers, and have the kernel stop Git even if only enclos is killed.
+priv fn exec_git() needs { GitChild, std.sys.Env } fails { std.os.Errno } {
+    let _ = GitChild.prctl(PR_SET_PDEATHSIG, std.sys.SIGKILL.to_i64())?
+    // The parent could have died before prctl. Never run Git for a new parent.
+    let parent = GitChild.getppid()
+    if std.sys.Env.arg(0) != .Some("$parent") { return }
+    let _ = GitChild.setpgid(0, GitChild.getpgid(parent)?)?
+    provide { std.mem.Arena } {
+        // Replace the parent PID with argv[0]. A -C path need not be UTF-8.
+        let git = c"git"
+        let argv: Vec<u64> = [git.as_ptr()]
+        while std.sys.Env.arg_bytes(argv.len()) is .Some(word) {
+            let arg = std.ffi.CStr.from_bytes(word) ?? fail std.os.Errno { code: std.os.EINVAL }
+            argv.push(arg.as_ptr())
+        }
+        argv.push(0)
+        let _ = GitChild.execvp(git, argv)?
+    }
+}
+
 priv extern service ProcessMask {
     fn umask(mask: u32) -> u32 = "umask";
 }
@@ -139,6 +171,19 @@ priv fn problem_at(path: [u8], code: i32) -> Problem {
     let file = std.path.OsPath.from_bytes(path).display_safe()
     let error = std.os.Errno { code }
     Problem { why: "$file: ${error.message()}" }
+}
+
+priv fn check_readable(root: str, name: [u8]) needs { std.os.Libc } fails { Problem } {
+    try {
+        let dir = std.os.DirFd.open_dir_nofollow(root)?
+        defer dir.close_quiet()
+        if kind(dir.borrow_dir(), name)? is .Some(.File) {
+            let file = dir.open_at_bytes(name, std.os.o_nofollow() | std.os.O_NONBLOCK, 0)?
+            std.os.close_quiet(move file)
+        }
+    } catch {
+        std.os.Errno { code } => fail problem_at(name, code),
+    }
 }
 
 priv fn reserve_checkout(path: str) -> std.os.DirFd needs { std.os.Libc } fails { Problem } {

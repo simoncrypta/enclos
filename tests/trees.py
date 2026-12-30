@@ -3,6 +3,7 @@ import os
 from pathlib import Path
 import subprocess
 
+from create import output
 from helpers import executable_dir, git
 
 
@@ -14,9 +15,35 @@ def run(binary, cwd, *args, code=0):
     return result
 
 
+def registrations(cwd):
+    return output(cwd, "worktree", "list", "--porcelain", "-z")
+
+
+def index_state(dst):
+    index = Path(os.fsdecode(output(dst, "rev-parse", "--git-path", "index")[:-1]))
+    stat = index.stat()
+    return index.read_bytes(), stat.st_ino, stat.st_mtime_ns, stat.st_ctime_ns
+
+
+def refuses_removal(binary, cwd, target):
+    before = registrations(cwd)
+    run(binary, cwd, "remove", "--check", target, code=1)
+    assert registrations(cwd) == before
+    result = run(binary, cwd, "remove", target, code=1)
+    assert registrations(cwd) == before
+    return result
+
+
 def commit(dst, file):
     git(dst, "add", file)
     git(dst, "-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "-qm", "work")
+
+
+def reports_version_without_git(binary, src, dst):
+    os.environ["PATH"] = ""
+    result = run(binary, src.parent, "--version")
+    assert result.stdout == b"enclos 0.1.0-dev\n" and not result.stderr
+    run(binary, src.parent, "--version", "extra", code=2)
 
 
 def lists_registered_trees(binary, src, dst):
@@ -43,8 +70,15 @@ def removes_only_the_checkout(binary, src, dst):
     (dst / ".gitignore").write_text("cache/\n")
     commit(dst, ".gitignore")
     (dst / "cache").mkdir()
-    (dst / "cache/ignored").touch()
+    (dst / "cache/ignored").write_text("keep")
     (dst / "empty").mkdir()
+    os.utime(dst / ".gitignore", (100, 100))  # A status refresh would rewrite the index.
+    index = index_state(dst)
+    trees = registrations(src)
+    result = run(binary, src, "remove", "--check", "../linked")
+    assert not result.stdout and not result.stderr
+    assert index_state(dst) == index and registrations(src) == trees
+    assert (dst / "cache/ignored").read_text() == "keep" and (dst / "empty").is_dir()
     result = run(binary, src, "remove", "../linked")
     assert b"ignored" in result.stderr and not result.stdout
     assert not dst.exists() and src.is_dir()
@@ -56,17 +90,22 @@ def refuses_non_roots_and_locked_trees(binary, src, dst):
     alias = src.parent / "alias"
     alias.symlink_to(dst)
     (dst / "sub").mkdir()
-    run(binary, dst, "remove", src, code=1)
+    refuses_removal(binary, dst, src)
     for target in (dst.name, src.parent, dst / "sub", alias, ""):
-        run(binary, src, "remove", target, code=1)
-    run(binary, dst, "remove", ".", code=1)
+        refuses_removal(binary, src, target)
+    refuses_removal(binary, dst, ".")
     run(binary, src, "remove", "--force", code=2)
     run(binary, src, "remove", "--force", dst, code=2)
+    run(binary, src, "remove", "--check", code=2)
+    run(binary, src, "remove", "--check", dst, "extra", code=2)
     git(src, "worktree", "lock", dst)
-    run(binary, src, "remove", dst, code=1)
+    refuses_removal(binary, src, dst)
+    git(src, "worktree", "unlock", dst)
+    git(src, "worktree", "lock", "--reason", "in use", dst)
+    refuses_removal(binary, src, dst)
     assert (dst / ".git").is_file() and (src / ".git").is_dir()
     dst.rename(src.parent / "moved")
-    run(binary, src, "remove", dst, code=1)
+    refuses_removal(binary, src, dst)
     assert json.loads(run(binary, src, "list", "--json").stdout)[1]["missing"]
 
 
@@ -76,12 +115,12 @@ def refuses_untracked_and_uncommitted_work(binary, src, dst):
     folder.mkdir()
     file = folder / "work"
     file.write_text("keep")
-    run(binary, src, "remove", dst, code=1)
+    refuses_removal(binary, src, dst)
     git(dst, "add", "folder")
-    run(binary, src, "remove", dst, code=1)
+    refuses_removal(binary, src, dst)
     commit(dst, "folder")
     file.write_text("changed")
-    run(binary, src, "remove", dst, code=1)
+    refuses_removal(binary, src, dst)
     assert file.read_text() == "changed"
 
 
@@ -92,15 +131,13 @@ def refuses_same_size_edit_with_restored_mtime(binary, src, dst):
     commit(dst, "tracked")
     file.write_text("new")
     os.utime(file, (100, 100))
-    path = subprocess.check_output(["git", "-C", dst, "rev-parse", "--git-path", "index"], text=True)
-    index = Path(path.rstrip("\n"))
-    original = index.read_bytes()
+    original = index_state(dst)
     scratch = src / "scratch"
     scratch.mkdir()
     os.environ["TMPDIR"] = scratch.name
-    result = run(binary, src, "remove", dst, code=1)
+    result = refuses_removal(binary, src, dst)
     assert b"uncommitted" in result.stderr and b"ignored" not in result.stderr
-    assert file.read_text() == "new" and index.read_bytes() == original
+    assert file.read_text() == "new" and index_state(dst) == original
     assert not list(scratch.iterdir())
     file.write_text("old")
     run(binary, src, "remove", dst)
@@ -111,21 +148,39 @@ def refuses_replaced_and_nested_trees(binary, src, dst):
     (src / ".git/info/exclude").write_text("cache/\n")
     nested = dst / "cache/child"
     git(src, "worktree", "add", "-q", "--detach", nested)
-    run(binary, src, "remove", dst, code=1)
+    refuses_removal(binary, src, dst)
     assert (nested / ".git").is_file()
     nested.rename(src.parent / "saved")
     nested.mkdir()
     git(nested, "init", "-q", "-b", "main")
-    run(binary, src, "remove", nested, code=1)
+    refuses_removal(binary, src, nested)
     assert (nested / ".git").is_dir()
+
+
+def refuses_filters_without_running_them(binary, src, dst):
+    (dst / ".gitattributes").write_text("tracked filter=cache\n")
+    (dst / "tracked").write_text("contents")
+    commit(dst, ".")
+    git(src, "config", "filter.cache.clean", 'tee "$HOME/filter-cache"')
+    refuses_removal(binary, src, dst)
+    assert not (src.parent / "filter-cache").exists()
+
+
+def refuses_submodule_storage(binary, src, dst):
+    modules = Path(os.fsdecode(output(dst, "rev-parse", "--git-path", "modules")[:-1]))
+    modules.mkdir()
+    refuses_removal(binary, src, dst)
+    assert modules.is_dir()
 
 
 def refuses_redirected_checkout(binary, src, dst):
     other = src.parent / "other"
     git(src, "worktree", "add", "-q", "--detach", other)
-    (dst / ".git").write_bytes((other / ".git").read_bytes())
-    run(binary, src, "remove", dst, code=1)
+    redirected = (other / ".git").read_bytes()
+    (dst / ".git").write_bytes(redirected)
+    refuses_removal(binary, src, dst)
     assert (dst / ".git").is_file() and (other / ".git").is_file()
+    assert (dst / ".git").read_bytes() == (other / ".git").read_bytes() == redirected
 
 
 def rechecks_dirty_state_at_removal(binary, src, dst):
@@ -145,18 +200,40 @@ exec git "$@"
     assert (dst / "new").is_file()
 
 
+def reports_unreadable_tracked_file(binary, src, dst):
+    tracked = dst / "tracked\nfile"
+    tracked.write_text("unchanged")
+    commit(dst, tracked.name)
+    before = index_state(dst)
+    tracked.chmod(0)
+    try:
+        assert not os.access(tracked, os.R_OK)
+        result = run(binary, src, "remove", "--check", dst, code=2)
+        assert b"Permission denied" in result.stderr
+        run(binary, src, "remove", dst, code=1)
+        assert index_state(dst) == before
+    finally:
+        tracked.chmod(0o644)
+    run(binary, src, "remove", "--check", dst)
+    assert tracked.read_text() == "unchanged"
+
+
 def refuses_uncertain_status(binary, src, dst):
     folder = dst / "private"
     folder.mkdir()
     (folder / "work").touch()
     folder.chmod(0)
     try:
+        trees = registrations(src)
+        result = run(binary, src, "remove", "--check", dst, code=2)
+        assert b"Permission denied" in result.stderr and registrations(src) == trees
         result = run(binary, src, "remove", dst, code=1)
         assert b"Permission denied" in result.stderr
         assert (dst / ".git").is_file()
     finally:
         if folder.exists():
             folder.chmod(0o700)
+    assert (folder / "work").is_file()
 
 
 def refuses_hidden_changes(binary, src, dst):
@@ -166,14 +243,14 @@ def refuses_hidden_changes(binary, src, dst):
     for flag in ("assume-unchanged", "skip-worktree"):
         git(dst, "update-index", "--" + flag, "tracked")
         file.write_text("hidden")
-        run(binary, src, "remove", dst, code=1)
+        refuses_removal(binary, src, dst)
         assert file.read_text() == "hidden"
         git(dst, "update-index", "--no-" + flag, "tracked")
     git(dst, "add", "tracked")
     file.write_text("original")
     os.environ["GIT_INDEX_FILE"] = str(src.parent / "other-index")
     git(dst, "read-tree", "HEAD")
-    run(binary, src, "remove", dst, code=1)
+    refuses_removal(binary, src, dst)
     assert (dst / ".git").is_file()
 
 
@@ -182,7 +259,7 @@ def refuses_case_collisions(binary, src, dst):
     commit(dst, "tracked")
     git(src, "config", "core.ignoreCase", "true")
     (dst / "TRACKED").write_text("mine")
-    run(binary, src, "remove", dst, code=1)
+    refuses_removal(binary, src, dst)
     assert (dst / "TRACKED").read_text() == "mine"
 
 
@@ -192,7 +269,7 @@ def refuses_hidden_mode_changes(binary, src, dst):
     commit(dst, "tracked")
     git(src, "config", "core.fileMode", "false")
     file.chmod(0o755)
-    run(binary, src, "remove", dst, code=1)
+    refuses_removal(binary, src, dst)
     assert file.stat().st_mode & 0o100
 
 
@@ -207,12 +284,16 @@ def refuses_changes_hidden_by_fsmonitor(binary, src, dst):
         commit(dst, "tracked")
         git(dst, "status", "--porcelain")
         file.write_text("mine")
-        run(binary, src, "remove", dst, code=1)
+        refuses_removal(binary, src, dst)
         assert file.read_text() == "mine"
 
 
 def refuses_lossy_path_matches(binary, src, dst):
     target = src.parent / "\ufffd"
     git(src, "worktree", "move", dst, target)
-    run(binary, src, "remove", os.fsencode(src.parent) + b"/\xff", code=1)
+    invalid = os.fsencode(src.parent) + b"/\xff"
+    run(binary, src, "remove", "--check", invalid, code=2)
+    run(binary, src, "remove", "--check", b"-\xff", code=2)
+    run(binary, src, "remove", "--check", target, b"\xff", code=2)
+    run(binary, src, "remove", invalid, code=1)
     assert (target / ".git").is_file()

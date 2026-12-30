@@ -1,6 +1,7 @@
 # enclos
 
 Create, list and remove Git worktrees on Linux. Copy ignored files into a new checkout.
+Run `enclos --version` to print the version without opening a repository.
 
 ## Create a worktree
 
@@ -8,6 +9,7 @@ Create, list and remove Git worktrees on Linux. Copy ignored files into a new ch
 enclos create feat/search --base origin/main
 enclos create fix --base 1a2b3c4
 enclos create review
+enclos create --existing topic
 ```
 
 `enclos create BRANCH [--base REV]` prints the absolute path on stdout.
@@ -15,6 +17,12 @@ Without `--base`, it checks out a local branch if it exists or creates one
 at `HEAD`. With `--base`, the branch must be new. Use a local commit or
 remote-tracking ref. Enclos doesn't fetch, run checkout hooks or copy
 ignored files during creation.
+
+`enclos create --existing BRANCH` requires a local branch, not a symbolic
+alias. Before switching, it locks the branch and checks the original tip.
+It won't recreate a missing branch from `HEAD` or a remote. Git checks for
+other worktrees using the branch, including a bisect. Don't switch another
+worktree to that branch concurrently: the ref lock doesn't prevent that.
 
 For a main checkout at `/work/app`, `feat/search` goes in `/work/app.feat-search`.
 To use `/work/feat-search` instead, run `git config --local enclos.parent ..`.
@@ -27,6 +35,16 @@ fails, it removes its own clean checkout. If it finds other work (including
 ignored files) or can't safely clean up, it leaves the folder and reports
 the path on stderr. Wait for the command to finish before writing there:
 Git can't exclude a writer during the final removal.
+
+## Interrupt a command
+
+Enclos uses `/proc/self/exe` to tie Git to its lifetime. Killing only enclos
+stops Git, but helpers Git already started can finish. To stop them too,
+signal the command's process group. Use group `SIGKILL` if they ignore
+`SIGTERM`. A group signal can't reach helpers that left the group.
+
+`SIGKILL` prevents cleanup. Earlier writes stay. Check `enclos list`, the
+checkout and any locks before retrying. `create` won't reuse an occupied path.
 
 ## List worktrees
 
@@ -52,8 +70,15 @@ From another checkout of the same repository, run `enclos remove PATH`
 with the linked worktree's root, not a branch name:
 
 ```sh
+enclos remove --check /work/app.feat-search
 enclos remove /work/app.feat-search
 ```
+
+`remove --check PATH` runs the removal checks without removing files or
+changing the worktree's index or registration. It exits `0` if the checks
+pass, `1` on refusal (for example, a lock or local edits), and `2` if it
+can't complete the checks or the usage is invalid. The check doesn't reserve
+the checkout. `remove` repeats the checks and Git can still refuse.
 
 **Ignored files go with the folder.** Save any you need first. Enclos warns
 on stderr before asking Git to remove the checkout. It keeps the branch
@@ -61,6 +86,8 @@ and never forces removal. It refuses the main checkout, locked or missing
 worktrees, staged or unstaged changes and untracked files. It also refuses
 paths containing another worktree registered in this repository and index
 flags that can hide edits, such as `assume-unchanged` and `skip-worktree`.
+Both commands refuse tracked files with a `filter` attribute because even
+checking their contents can run a program that writes to disk.
 
 Enclos checks the real index for staged work. It also checks tracked files
 against `HEAD` using a fresh temporary index, so restoring a timestamp

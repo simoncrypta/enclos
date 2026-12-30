@@ -40,6 +40,88 @@ def checks_out_existing_branch_in_configured_parent(binary, src, dst):
     assert output(path, "symbolic-ref", "HEAD") == b"refs/heads/pr\n"
 
 
+def requires_an_existing_local_branch(binary, src, dst):
+    git(src, "update-ref", "refs/remotes/origin/topic", "HEAD")
+    trees = output(src, "worktree", "list", "--porcelain")
+    path = Path(str(src) + ".topic")
+    create(binary, src, "--existing", "topic", success=False)
+    assert not path.exists() and not output(src, "branch", "--list", "topic")
+    assert output(src, "worktree", "list", "--porcelain") == trees
+    git(src, "branch", "topic")
+    git(src, "-c", "user.name=Test", "-c", "user.email=test@example.org",
+        "commit", "--allow-empty", "-qm", "advance main")
+    assert create(binary, src, "--existing", "topic").stdout == os.fsencode(path) + b"\n"
+    assert output(path, "symbolic-ref", "HEAD") == b"refs/heads/topic\n"
+    assert output(path, "rev-parse", "HEAD") == output(src, "rev-parse", "HEAD^")
+
+
+def refuses_a_branch_that_changes_during_create(binary, src, dst):
+    git(src, "-c", "user.name=Test", "-c", "user.email=test@example.org",
+        "commit", "--allow-empty", "-qm", "second")
+    git(src, "branch", "topic")
+    trees = output(src, "worktree", "list", "--porcelain")
+    with executable_dir(binary, src.parent) as tools:
+        wrapper = Path(tools) / "git"
+        wrapper.write_text('''#!/bin/sh -e
+PATH=${PATH#*:}
+case " $* " in *" worktree add "*) git update-ref "$CHANGE" refs/heads/topic HEAD^ ;; esac
+exec git "$@"
+''')
+        wrapper.chmod(0o700)
+        os.environ["PATH"] = tools + ":" + os.environ["PATH"]
+        for change, expected in [("--no-deref", output(src, "rev-parse", "HEAD^")), ("-d", b"")]:
+            os.environ["CHANGE"] = change
+            create(binary, src, "--existing", "topic", success=False)
+            assert not Path(str(src) + ".topic").exists()
+            assert output(src, "worktree", "list", "--porcelain") == trees
+            assert output(src, "branch", "--format=%(objectname)", "--list", "topic") == expected
+
+
+def refuses_alias_to_occupied_branch(binary, src, dst):
+    git(src, "symbolic-ref", "refs/heads/topic", "refs/heads/main")
+    trees = output(src, "worktree", "list", "--porcelain")
+    create(binary, src, "--existing", "topic", success=False)
+    assert output(src, "worktree", "list", "--porcelain") == trees
+    assert output(src, "symbolic-ref", "refs/heads/topic") == b"refs/heads/main\n"
+
+
+def refuses_branch_replaced_by_alias(binary, src, dst):
+    git(src, "branch", "topic")
+    git(src, "branch", "other")
+    git(src, "-c", "user.name=Test", "-c", "user.email=test@example.org",
+        "commit", "--allow-empty", "-qm", "advance main")
+    trees = output(src, "worktree", "list", "--porcelain")
+    with executable_dir(binary, src.parent) as tools:
+        wrapper = Path(tools) / "git"
+        wrapper.write_text('''#!/bin/sh -e
+PATH=${PATH#*:}
+case " $* " in
+    *" checkout-index "*) git symbolic-ref refs/heads/topic refs/heads/other ;;
+    *" switch "*) git update-ref refs/heads/other HEAD ;;
+esac
+exec git "$@"
+''')
+        wrapper.chmod(0o700)
+        os.environ["PATH"] = tools + ":" + os.environ["PATH"]
+        create(binary, src, "--existing", "topic", success=False)
+        assert not Path(str(src) + ".topic").exists()
+        assert output(src, "worktree", "list", "--porcelain") == trees
+        assert output(src, "symbolic-ref", "refs/heads/topic") == b"refs/heads/other\n"
+        assert output(src, "rev-parse", "other") == output(src, "rev-parse", "HEAD^")
+
+
+def respects_branch_reserved_by_bisect(binary, src, dst):
+    git(dst, "switch", "-qc", "topic")
+    for n in range(3):
+        git(dst, "-c", "user.name=Test", "-c", "user.email=test@example.org",
+            "commit", "--allow-empty", "-qm", str(n))
+    git(dst, "bisect", "start", "HEAD", "HEAD~3")
+    trees = output(src, "worktree", "list", "--porcelain")
+    create(binary, src, "--existing", "topic", success=False)
+    assert not Path(str(src) + ".topic").exists()
+    assert output(src, "worktree", "list", "--porcelain") == trees
+
+
 def refuses_collisions_and_bad_inputs(binary, src, dst):
     path = Path(str(src) + ".a-b")
     path.mkdir()
