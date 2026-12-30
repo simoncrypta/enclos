@@ -1,0 +1,129 @@
+namespace enclos
+
+@derive(std.Json)
+priv struct Tree {
+    branch: Option<str>,
+    path: str,
+    main: bool,
+    detached: bool,
+    missing: bool,
+}
+
+priv fn worktrees() -> Vec<Tree>
+    needs { std.sys.Process, std.sys.Stdio, std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let data = git(["worktree", "list", "--porcelain", "-z"])?
+    let text = std.text.from_utf8(data) ?? fail Problem { why: "non-UTF-8 worktree listing" }
+    let trees: Vec<Tree> = []
+    for record in text.split("\0\0") {
+        if record.is_empty() { continue }
+        let fields = record.split("\0")
+        if !fields[0].starts_with("worktree /") { fail Problem { why: "invalid worktree path" } }
+        let path = fields[0][9..].clone()
+        let branch: Option<str> = .None
+        let detached = false
+        for field in fields {
+            if field == "bare" { fail Problem { why: "no main checkout" } }
+            if field == "detached" { detached = true }
+            if field.starts_with("branch refs/heads/") { branch = .Some(field[18..].clone()) }
+        }
+        // A locked worktree never gets Git's prunable annotation, even when gone.
+        let main = trees.is_empty()
+        let missing = !std.sys.Fs.exists("$path/.git")?
+        trees.push(Tree { branch, path, main, detached, missing })
+    }
+    trees
+}
+
+priv fn list_trees(json: bool)
+    needs { std.sys.Process, std.sys.Stdio, std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let trees = worktrees()?
+    if json { return std.sys.Stdio.write_out("${std.json.encode(trees)}\n")? }
+    for tree in trees {
+        let role = if tree.main { "main" } else { "linked" }
+        let branch = tree.branch ?? "(detached)"
+        let missing = if tree.missing { " (missing)" } else { "" }
+        std.sys.Stdio.write_out("$role\t$branch\t${std.json.encode(tree.path)}$missing\n")?
+    }
+}
+
+priv fn linked_root(path: str) -> str
+    needs { std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { Problem, std.sys.IoError } {
+    for key in ["GIT_INDEX_FILE", "GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE"] {
+        if std.sys.Env.var_bytes(key).is_some() { fail Problem { why: "unset $key before removal" } }
+    }
+    let cwd = std.path.resolve(".")?
+    let root = std.path.resolve(path)?
+    if root != std.path.normalize(std.path.join(cwd, path)) || cwd == root || cwd.starts_with("$root/") {
+        fail Problem { why: "refusing a symlink or the current checkout" }
+    }
+    let found = false
+    for tree in worktrees()? {
+        if tree.path.starts_with("$root/") { fail Problem { why: "contains a registered worktree" } }
+        if tree.path != root { continue }
+        if tree.main { fail Problem { why: "cannot remove the main checkout" } }
+        if tree.missing { fail Problem { why: "missing worktree" } }
+        found = true
+    }
+    if !found || std.sys.Fs.lstat("$root/.git")?.kind != .File {
+        fail Problem { why: "not a registered linked worktree root" }
+    }
+    let common = git(["rev-parse", "--path-format=absolute", "--git-common-dir"])?
+    let target = git(["rev-parse", "--show-toplevel", "--path-format=absolute", "--git-common-dir"], root)?
+    let expected = std.bytes.Bytes.new()
+    expected.push_str("$root\n")
+    expected.push_bytes(common)
+    if !std.bytes.eq(target, expected) { fail Problem { why: "worktree changed" } }
+    root
+}
+
+priv fn index_env(path: str) -> Option<std.sys.EnvMap> needs { std.sys.Env } fails { Problem } {
+    .Some(std.sys.Env.snapshot().set("GIT_INDEX_FILE", path) ?? fail Problem { why: "invalid index path" })
+}
+
+// A same-size edit with a restored mtime can match the real index's cached stat.
+// Read HEAD into an empty index so Git has to compare the tracked contents.
+priv fn check_contents(root: str, options: Vec<str>)
+    needs { std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Random, std.os.Libc }
+    fails { Problem, std.sys.IoError } {
+    let base = std.path.resolve(std.sys.temp_dir())?
+    let nonce = std.rand.below(std.u64.MAX) ?? fail Problem { why: "cannot choose a temporary index name" }
+    let dir = "$base/.enclos-index-$nonce"
+    let held = reserve_checkout(dir)?
+    defer held.close_quiet()
+    let index = "$dir/index"
+    let opts = options.clone()
+    for option in ["-c", "core.splitIndex=false", "-c", "core.sparseCheckout=false"] { opts.push(option.clone()) }
+    let result = try {
+        let _ = git(["read-tree", "HEAD"], root, false, opts, index_env(index)?)?
+        git(["status", "--porcelain", "--untracked-files=no", "--ignore-submodules=none"], root, false, opts, index_env(index)?)?
+    }
+    discard_index(dir, held)?
+    if !result?.is_empty() { fail Problem { why: "worktree has uncommitted changes" } }
+}
+
+priv fn remove_tree(path: str)
+    needs { std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Random, std.os.Libc }
+    fails { Problem, std.sys.IoError } {
+    let root = linked_root(path)?
+    // Make both checks inspect files on disk, even with stale caches or settings
+    // from a case-insensitive filesystem. Don't refresh a redirected index.
+    let options: Vec<str> = ["--no-optional-locks", "-c", "status.showUntrackedFiles=all",
+        "-c", "core.ignoreCase=false", "-c", "core.fileMode=true", "-c", "core.symlinks=true",
+        "-c", "core.trustctime=true", "-c", "core.checkStat=default", "-c", "core.untrackedCache=false"]
+    for option in CHECKOUT_OPTIONS { options.push(option.clone()) }
+    let status = git(["status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"], root, false, options)?
+    if !status.is_empty() { fail Problem { why: "worktree has uncommitted or untracked files" } }
+    // Only ordinary cached entries (H) are safe. Lowercase and S can hide edits.
+    let files = git(["ls-files", "-v", "-z"], root, false, options)?
+    let i: u64 = 0
+    while i < files.len() {
+        if !std.bytes.starts_with(files[i..], "H ") {
+            fail Problem { why: "index flags may hide changes" }
+        }
+        i = std.bytes.find_byte(files, i, files.len(), 0) + 1
+    }
+    check_contents(root, options)?
+    std.sys.Stdio.write_err_bytes("enclos: removing the worktree also removes ignored files\n")?
+    // Git validates the backlink, checks the lock and rechecks for changes.
+    let _ = git(["worktree", "remove", "--", root], [], false, options)?
+}

@@ -8,6 +8,7 @@ sys.dont_write_bytecode = True
 import copy_cases
 import create
 import publication
+import trees
 from helpers import checkout
 
 
@@ -35,6 +36,20 @@ tests = (
     publication.failed_publish_cleans_read_only_subtrees,
     publication.merges_after_staging_an_execute_only_subdirectory,
     copy_cases.copies_a_read_only_directory,
+    trees.lists_registered_trees,
+    trees.removes_only_the_checkout,
+    trees.refuses_non_roots_and_locked_trees,
+    trees.refuses_untracked_and_uncommitted_work,
+    trees.refuses_same_size_edit_with_restored_mtime,
+    trees.refuses_replaced_and_nested_trees,
+    trees.refuses_redirected_checkout,
+    trees.rechecks_dirty_state_at_removal,
+    trees.refuses_uncertain_status,
+    trees.refuses_hidden_changes,
+    trees.refuses_case_collisions,
+    trees.refuses_hidden_mode_changes,
+    trees.refuses_changes_hidden_by_fsmonitor,
+    trees.refuses_lossy_path_matches,
 )
 
 

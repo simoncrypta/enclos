@@ -1,6 +1,6 @@
 # enclos
 
-Create Git worktrees on Linux and copy ignored files into them.
+Create, list and remove Git worktrees on Linux. Copy ignored files into a new checkout.
 
 ## Create a worktree
 
@@ -27,6 +27,45 @@ fails, it removes its own clean checkout. If it finds other work (including
 ignored files) or can't safely clean up, it leaves the folder and reports
 the path on stderr. Wait for the command to finish before writing there:
 Git can't exclude a writer during the final removal.
+
+## List worktrees
+
+In a repository with a main checkout, run `enclos list` to see it first,
+then the linked worktrees. Use `enclos list --json` in scripts. It prints
+one array:
+
+```json
+[
+  {"branch":"main","path":"/work/app","main":true,"detached":false,"missing":false},
+  {"branch":null,"path":"/work/review","main":false,"detached":true,"missing":true}
+]
+```
+
+`path` is absolute. `branch` is the local branch name or `null` for a
+detached HEAD. `missing` means Git still lists the checkout but its `.git`
+entry is absent, even if the worktree is locked. Both `list` and `remove`
+require Git's worktree listing to be valid UTF-8.
+
+## Remove a worktree
+
+From another checkout of the same repository, run `enclos remove PATH`
+with the linked worktree's root, not a branch name:
+
+```sh
+enclos remove /work/app.feat-search
+```
+
+**Ignored files go with the folder.** Save any you need first. Enclos warns
+on stderr before asking Git to remove the checkout. It keeps the branch
+and never forces removal. It refuses the main checkout, locked or missing
+worktrees, staged or unstaged changes and untracked files. It also refuses
+paths containing another worktree registered in this repository and index
+flags that can hide edits, such as `assume-unchanged` and `skip-worktree`.
+
+Enclos checks the real index for staged work. It also checks tracked files
+against `HEAD` using a fresh temporary index, so restoring a timestamp
+can't hide a same-size edit. Don't write to the checkout during removal.
+A write can race Git's final check.
 
 ## Copy ignored files
 
@@ -82,9 +121,7 @@ blood test
 python3 tests/cli.py ./enclos
 ```
 
-## Roadmap
-
-`list` and `remove` are planned.
+## About
 
 An *enclos* is a fenced pasture in French. The tool is being built for [bercail](https://github.com/simoncrypta/bercail), and will work without it.
 

@@ -163,6 +163,15 @@ priv fn check_checkout(path: str, held: std.os.DirFd, discard_empty: bool = fals
     }
 }
 
+priv fn discard_index(dir: str, held: std.os.DirFd) needs { std.os.Libc } fails { Problem } {
+    for name in ["index.lock", "index"] {
+        held.unlink_at(name, 0) catch {
+            std.os.Errno { code } => if code != std.os.ENOENT { fail problem_at(dir, code) },
+        }
+    }
+    check_checkout(dir, held, true)?
+}
+
 priv fn copy_paths(root: [u8], paths: [u8], extra: [u8])
     needs { Linux, ProcessMask, std.os.Libc, std.sys.Stdio, std.sys.Random, std.tasks.Tasks } fails { Problem } {
     let src = std.os.DirFd.open_dir_nofollow_bytes(root) catch {
