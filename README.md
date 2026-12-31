@@ -9,13 +9,21 @@ The `linux-x64` build needs a baseline x86-64 CPU, glibc 2.36 or newer and
 Git 2.46 or newer. You don't need Blood. The binary uses packed relative
 relocations (`GLIBC_ABI_DT_RELR`), which require glibc 2.36.
 
-The **Linux release build** workflow produces an `enclos-linux-x64` Actions
-artifact, not a GitHub release. Unzip it in an empty directory. Check the
-source commit and requirements in `metadata.txt`. From that directory, run:
+In an empty directory, download the files for `v0.1.0`:
+
+```sh
+base=https://github.com/simoncrypta/enclos/releases/download/v0.1.0
+curl -fsSLO "$base/enclos-0.1.0-linux-x64.tar.gz" &&
+curl -fsSLO "$base/SHA256SUMS" &&
+curl -fsSLO "$base/metadata.txt"
+```
+
+Check the source commit in `metadata.txt`. If the minimum requirements differ
+from this README, use those in `metadata.txt`. Then run:
 
 ```sh
 sha256sum --check --strict SHA256SUMS &&
-tar -xzf enclos-*-linux-x64.tar.gz &&
+tar -xzf enclos-0.1.0-linux-x64.tar.gz &&
 install -Dm755 enclos "$HOME/.local/bin/enclos" &&
 "$HOME/.local/bin/enclos" --version
 ```
@@ -168,6 +176,16 @@ blood build -o enclos
 blood test
 python3 tests/cli.py ./enclos
 ```
+
+## Publish a release
+
+The **Linux release build** workflow publishes only on a tag push that matches
+`v` plus the binary's version. Manual runs build and test only.
+
+If publishing stops, check GitHub Releases first. A rerun refuses an existing
+release or draft. If the release is public, verify its files and never replace
+them. If a draft remains, have the owner confirm it belongs to the failed run
+and discard only that draft. Keep the tag and rerun just the failed `publish` job.
 
 ## About
 
