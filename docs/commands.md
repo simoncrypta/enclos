@@ -1,0 +1,144 @@
+# Commands
+
+Run `enclos --version` to print the version without opening a repository.
+
+## Create a worktree
+
+```sh
+enclos create feat/search --base origin/main
+enclos create fix --base 1a2b3c4
+enclos create review
+enclos create --existing topic
+```
+
+`enclos create BRANCH [--base REV]` prints the absolute path on stdout.
+Without `--base`, it checks out a local branch if it exists or creates one
+at `HEAD`. With `--base`, the branch must be new. Use a local commit or
+remote-tracking ref. Enclos doesn't fetch, run checkout hooks or copy
+ignored files during creation.
+
+`enclos create --existing BRANCH` requires a local branch, not a symbolic
+alias. Before switching, it locks the branch and checks the original tip.
+It won't recreate a missing branch from `HEAD` or a remote. Git checks for
+other worktrees using the branch, including a bisect. Don't switch another
+worktree to that branch concurrently: the ref lock doesn't prevent that.
+
+For a main checkout at `/work/app`, `feat/search` goes in `/work/app.feat-search`.
+To use `/work/feat-search` instead, run `git config --local enclos.parent ..`.
+The parent must exist. Relative paths start at the main checkout. Enclos
+refuses occupied paths, even empty folders. Branches and paths must be UTF-8.
+
+Creation requires Git 2.46 or newer. Enclos checks out the files before
+creating and attaching a new branch in one Git transaction. If creation
+fails, it removes its own clean checkout. If it finds other work (including
+ignored files) or can't safely clean up, it leaves the folder and reports
+the path on stderr. Wait for the command to finish before writing there:
+Git can't exclude a writer during the final removal.
+
+## Interrupt a command
+
+Enclos uses `/proc/self/exe` to tie Git to its lifetime. Killing only enclos
+stops Git, but helpers Git already started can finish. To stop them too,
+signal the command's process group. Use group `SIGKILL` if they ignore
+`SIGTERM`. A group signal can't reach helpers that left the group.
+
+`SIGKILL` prevents cleanup. Earlier writes stay. Check `enclos list`, the
+checkout and any locks before retrying. `create` won't reuse an occupied path.
+
+## List worktrees
+
+In a repository with a main checkout, run `enclos list` to see it first,
+then the linked worktrees. Use `enclos list --json` in scripts. It prints
+one array:
+
+```json
+[
+  {"branch":"main","path":"/work/app","main":true,"detached":false,"missing":false},
+  {"branch":null,"path":"/work/review","main":false,"detached":true,"missing":true}
+]
+```
+
+`path` is absolute. `main` marks the main checkout. `branch` is the local
+branch name or `null` when `detached` is true (detached HEAD). `missing`
+means Git still lists the checkout but its `.git` entry is absent, even if
+the worktree is locked. Both `list` and `remove` require Git's worktree
+listing to be valid UTF-8.
+
+## Remove a worktree
+
+From another checkout of the same repository, run `enclos remove PATH`
+with the real path to the linked worktree's root, not a branch name or a
+symlink alias:
+
+```sh
+enclos remove --check /work/app.feat-search
+enclos remove /work/app.feat-search
+```
+
+`remove --check PATH` runs the removal checks without removing files or
+changing the worktree's index or registration. It exits `0` if the checks
+pass, `1` on refusal (for example, a lock or local edits), and `2` if it
+can't complete the checks or the usage is invalid. The check doesn't reserve
+the checkout. `remove` repeats the checks and Git can still refuse.
+
+**Ignored files go with the folder.** Save any you need first. Enclos warns
+on stderr before asking Git to remove the checkout. It keeps the branch
+and never forces removal.
+
+Both `remove` and `remove --check` refuse:
+
+- The main checkout, the current worktree and locked or missing worktrees.
+- A worktree whose Git registration no longer points back to it, or one
+  containing another worktree registered in the same repository.
+- Initialized submodules or a `modules` directory in the worktree’s Git directory.
+- Staged or unstaged changes, untracked files and index flags that can hide
+  edits, such as `assume-unchanged` and `skip-worktree`.
+- Tracked files with a `filter` attribute. Even checking their contents can
+  run a program that writes to disk.
+
+Unset `GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE` and `GIT_COMMON_DIR`
+before creating or removing a worktree, including checking removal.
+
+Enclos checks the real index for staged work. It also checks tracked files
+against `HEAD` using a fresh temporary index, so restoring a timestamp
+can't hide a same-size edit. Don't write to the checkout during removal.
+A write can race Git's final check.
+
+## Copy ignored files
+
+Run `enclos copy` at the root of the linked worktree. It takes no arguments.
+
+```sh
+cd ../my-linked-worktree
+enclos copy
+```
+
+Git supplies the ignored paths from the main checkout, **including secrets**
+such as `.env` unless you exclude their folder. Existing files stay untouched.
+Enclos preserves permissions, except that it drops setuid or setgid if the
+corresponding owner or group changes. It copies symlinks as links, even when
+their targets are outside the checkout. It skips nested worktrees, `.beads`,
+`.bercail` and `.entire`. To skip another folder by name at any depth, run
+`git config --local --add enclos.exclude build` once per name.
+
+On btrfs and reflink-enabled XFS, files can share disk blocks until you edit
+them. If cloning isn't available, enclos prints one warning and copies the
+bytes. Enclos forwards Git warnings and skips sources that disappear after
+Git lists them. On a copy error it names the path and exits nonzero.
+
+Enclos builds each missing folder inside a private temporary directory,
+then moves the completed folder into place without replacing anything.
+If another writer creates the folder first, enclos discards its temporary
+copy and adds only missing files. In existing folders it publishes files
+one at a time. An error leaves previously published files in place.
+
+A killed copy can leave a `.enclos-copy-<number>` directory visible to Git.
+Enclos reserves these directory names. On rerun it reports any it encounters
+but never reuses or removes them. Before removing one yourself, check its
+contents and make sure no copy is still running.
+
+Linux needs write access to move a folder between parents. For a read-only
+folder, enclos moves the complete copy while it is still owner-only, then
+sets the requested mode. If killed between those calls, the folder remains
+owner-only. Check its permissions before sharing it; a rerun does not change
+the mode of an existing folder.
